@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>TNCSC · ID Card Studio</title>
+  <link rel="stylesheet" href="/ui/style.css">
+  <script>window.APP_TOKEN = "__APP_TOKEN__";</script>
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <img class="brandmark" src="/assets/logo.png" alt="Temple and paddy emblem">
+    <div class="brandtext"><strong>TNCSC ID Card Studio</strong><small>Chennai South Region · operator review</small></div>
+    <span id="status" class="status">Ready</span>
+  </header>
+  <main class="workspace">
+    <section class="panel scan-panel">
+      <div class="panel-head"><div><span class="eyebrow">01 · SOURCE</span><h2>Original form</h2></div><span class="pill">Local</span></div>
+      <div class="toolbar">
+        <label class="button primary">Import scan<input id="file" type="file" accept="image/png,image/jpeg,application/pdf" hidden></label>
+        <button id="sample" class="button ghost">Load sample form</button>
+      </div>
+      <div class="zoom-row"><span>Zoom</span><input id="zoom" type="range" min="100" max="260" value="110"><strong id="zoom-value">110%</strong></div>
+      <div id="viewer" class="viewer"><div id="scan-wrap" class="scan-wrap"><img id="scan-image" alt="Imported employee form"><div id="focus-box"></div></div><div id="empty-view" class="empty-view"><span>▧</span><strong>No form loaded</strong><p>Import a JPG, PNG, or single-page PDF to begin.</p></div></div>
+      <p class="panel-hint">Select a field in the review panel to jump to its handwritten area.</p>
+    </section>
+
+    <section class="panel review-panel">
+      <div class="panel-head"><div><span class="eyebrow">02 · REVIEW</span><h2>Employee details</h2></div><span class="pill gold">Locked schema</span></div>
+      <div class="extract-actions">
+        <button id="extract-local" class="button secondary">Extract locally</button>
+      </div>
+      <p id="extraction-note" class="panel-hint">Review every handwritten field before export.</p>
+      <label class="section-label" for="card-color">Card colour</label>
+      <select id="card-color" class="card-color">
+        <option value="green">Green · Packer</option>
+        <option value="blue">Blue · Other role</option>
+        <option value="red">Red · Other role</option>
+      </select>
+      <form id="employee-form" autocomplete="off"></form>
+      <section class="crop-section">
+        <div class="section-title"><h3>Image crops</h3><span>Adjust in source view</span></div>
+        <div class="crop-grid"><div><img id="photo-preview" alt="Cropped employee photo"><strong>Photo</strong></div><div><img id="signature-preview" alt="Cleaned signature"><strong>Signature</strong></div></div>
+        <div id="crop-controls"></div>
+      </section>
+      <div class="save-bar"><button id="save" type="button" class="button primary">Save reviewed details</button><span id="save-state">Changes save automatically</span></div>
+    </section>
+
+    <section class="panel card-panel">
+      <div class="panel-head"><div><span class="eyebrow">03 · OUTPUT</span><h2>Card preview</h2></div><span class="pill">CR-80 · 300 DPI</span></div>
+      <div class="card-stack"><div class="card-item"><span>FRONT</span><img id="front-card" alt="Live front of employee ID card"></div><div class="card-item"><span>BACK</span><img id="back-card" alt="Live back of employee ID card"></div></div>
+      <div class="export-section"><h3>Print files</h3><p>53.98 × 85.60 mm portrait · two-page PDF or separate 300 DPI PNGs</p><button id="export-pdf" class="button primary full">Export print-ready PDF</button><div class="export-row"><button id="export-front" class="button secondary">Front PNG</button><button id="export-back" class="button secondary">Back PNG</button></div></div>
+      <div id="issue-panel" class="issue-panel"><strong>Before printing</strong><p>Import a form and complete the review fields.</p></div>
+    </section>
+  </main>
+</body>
+</html>

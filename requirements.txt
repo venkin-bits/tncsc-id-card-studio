@@ -1,0 +1,5 @@
+# Runtime inventory only. Do not install from PyPI.
+# Uses the existing bundled Python 3.12 runtime:
+# pillow 12.3.0, numpy 2.3.5, reportlab 4.4.9,
+# pypdfium2 5.14.0, pypdf 6.10.0.
+# ONNX execution is implemented locally in core/onnx_numpy.py.
