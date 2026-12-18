@@ -1,6 +1,7 @@
 """Windows integration: own test processes only; never close a user's window."""
 from __future__ import annotations
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,12 @@ def run():
     if port_occupied():
         raise RuntimeError("Close the running app before this isolated lifecycle test")
     pythonw = Path(sys.executable).with_name("pythonw.exe")
+    env = None
+    if sys.prefix != sys.base_prefix:
+        # A venv's pythonw.exe is a stub that spawns the real interpreter as a child, so the server
+        # PID would differ from child.pid. Start the base interpreter the way the stub does.
+        env = {**os.environ, "__PYVENV_LAUNCHER__": str(pythonw)}
+        pythonw = Path(sys._base_executable).with_name("pythonw.exe")
     marker = ROOT / "output" / "server.json"
     children = []
     with tempfile.TemporaryDirectory(prefix="lifecycle-", dir=ROOT / "output") as folder:
@@ -39,7 +46,7 @@ def run():
             args = [str(pythonw), str(ROOT / "app.py"), "--data-dir", folder]
             if no_window:
                 args.append("--no-window")
-            child = subprocess.Popen(args, creationflags=subprocess.CREATE_NO_WINDOW, cwd=ROOT)
+            child = subprocess.Popen(args, creationflags=subprocess.CREATE_NO_WINDOW, cwd=ROOT, env=env)
             children.append(child)
             def ready():
                 if child.poll() is not None:

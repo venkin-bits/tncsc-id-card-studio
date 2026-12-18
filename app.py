@@ -5,6 +5,7 @@ import argparse
 import io
 import json
 import os
+import re
 import secrets
 import sys
 import threading
@@ -16,32 +17,51 @@ from urllib.parse import urlparse
 from PIL import Image
 
 from core.card_generator import pdf_bytes, png_bytes, render_back, render_front
-from core.cropper import (DEFAULT_PHOTO, DEFAULT_SIGNATURE, load_scan,
-                          normalize_scan, save_photo, save_signature)
+from core.cropper import (DEFAULT_PHOTO, DEFAULT_SIGNATURE, detect_photo_crop,
+                          detect_signature_crop, load_scan, normalize_scan,
+                          save_photo, save_signature, save_uploaded_media)
 from core.extractor import extract_local
+from core import groq_check
 from core.lifecycle import (APP_NAME, PORT, NativeBrowser, StartupMutex,
                             monitor_browser, prepare_port, process_identity)
 from schema import coerce_record, empty_record, normalize_record, validate_record
 
 ROOT = Path(__file__).resolve().parent
 OUTPUT = ROOT / "output"
-SAMPLE = Path.home() / "Personal-Works" / "ON-GOING" / "ON-GOING" / "TNCSC" / "Form.jpg"
+SAMPLE = ROOT / "inputs" / "e.jpeg"
 TOKEN = secrets.token_urlsafe(32)
 lock = threading.RLock()
 client = {"seen": False, "last": 0.0}
+def _default_regions() -> dict:
+    return json.loads((ROOT / "config" / "regions.json").read_text("utf-8"))
+
+
 state = {"record": empty_record(), "scan": None, "photo_crop": list(DEFAULT_PHOTO),
-         "signature_crop": list(DEFAULT_SIGNATURE), "extraction": {}, "card_color": "blue"}
+         "signature_crop": list(DEFAULT_SIGNATURE), "extraction": {}, "card_color": "blue",
+         "regions": _default_regions(), "generation": 0}
+
+
+def _replace_file(src: Path, dst: Path) -> None:
+    for attempt in range(4):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError:
+            if attempt == 3:
+                raise
+            time.sleep(0.02 * (attempt + 1))
 
 
 def _save_state() -> None:
     OUTPUT.mkdir(exist_ok=True)
     values = {"current.json": state["record"], "session.json": {
         "photo_crop": state["photo_crop"], "signature_crop": state["signature_crop"],
-        "extraction": state["extraction"], "card_color": state["card_color"]}}
+        "extraction": state["extraction"], "card_color": state["card_color"],
+        "regions": state.get("regions") or _default_regions()}}
     for name, value in values.items():
         temporary = OUTPUT / (name + ".tmp")
         temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding="utf-8")
-        temporary.replace(OUTPUT / name)
+        _replace_file(temporary, OUTPUT / name)
 
 
 def _load_state() -> None:
@@ -63,8 +83,18 @@ def _load_state() -> None:
                 state[key] = session.get(key, state[key])
             state["extraction"] = session.get("extraction", {})
             state["card_color"] = session.get("card_color", state["card_color"])
+            state["regions"] = session.get("regions", state.get("regions") or _default_regions())
         except (ValueError, KeyError):
             pass
+
+
+def _groq_key() -> str:
+    """Optional Groq key: environment first, then the local settings file written by the UI."""
+    try:
+        saved = json.loads((OUTPUT / "groq.json").read_text("utf-8")).get("api_key", "")
+    except (OSError, ValueError):
+        saved = ""
+    return os.environ.get("GROQ_API_KEY", "").strip() or str(saved).strip()
 
 
 def _state_payload() -> dict:
@@ -72,7 +102,8 @@ def _state_payload() -> dict:
             "signature_crop": state["signature_crop"], "extraction": state["extraction"],
             "card_color": state["card_color"],
             "has_scan": state["scan"] is not None, "has_sample": SAMPLE.exists(),
-            "regions": json.loads((ROOT / "config" / "regions.json").read_text("utf-8")),
+            "regions": state.get("regions") or _default_regions(),
+            "groq": bool(_groq_key()),
             "issues": validate_record(state["record"])}
 
 
@@ -132,6 +163,16 @@ class Handler(BaseHTTPRequestHandler):
             if not logo.exists():
                 logo = ROOT / "assets" / "tncsc_logo.png"
             self._response(200, logo.read_bytes(), "image/png")
+        elif path == "/assets/tncsc_logo.png":
+            self._response(200, (ROOT / "assets" / "tncsc_logo.png").read_bytes(), "image/png")
+        elif path.startswith("/assets/card/"):
+            name = Path(path).name
+            target = (ROOT / "assets" / "card" / name).resolve()
+            if path != f"/assets/card/{name}" or target.parent != (ROOT / "assets" / "card").resolve() or not target.is_file():
+                self._json(404, {"error": "Asset not found"})
+                return
+            mime = "image/jpeg" if target.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
+            self._response(200, target.read_bytes(), mime)
         elif path in {"/ui/app.js", "/ui/style.css"}:
             suffix = Path(path).name
             self._response(200, (ROOT / "ui" / suffix).read_bytes(),
@@ -152,6 +193,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if not self._allowed(mutation=True):
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if 0 < length <= 4096:
+                self.rfile.read(length)
             self._json(403, {"error": "Forbidden"})
             return
         try:
@@ -189,11 +233,13 @@ class Handler(BaseHTTPRequestHandler):
                     image.save(OUTPUT / "scan.png", format="PNG")
                     state["scan"] = image
                     state["record"] = empty_record()
-                    state["photo_crop"] = list(DEFAULT_PHOTO)
-                    state["signature_crop"] = list(DEFAULT_SIGNATURE)
+                    state["photo_crop"] = list(detect_photo_crop(image))
+                    state["signature_crop"] = list(detect_signature_crop(image))
                     state["extraction"] = {}
                     state["card_color"] = "blue"
-                    self._regenerate_crops()
+                    state["regions"] = _default_regions()
+                    state["generation"] += 1  # invalidates any extraction already in flight
+                    self._regenerate_crops(allow_empty_signature=True)
                     _save_state()
                     self._json(200, _state_payload())
             elif path == "/api/crops":
@@ -216,13 +262,38 @@ class Handler(BaseHTTPRequestHandler):
                         raise
                     _save_state()
                     self._json(200, _state_payload())
+            elif path == "/api/media/replace":
+                kind = self.headers.get("X-Kind", "").strip().lower()
+                if kind not in {"photo", "signature"}:
+                    raise ValueError("Specify X-Kind as photo or signature")
+                with lock:
+                    OUTPUT.mkdir(exist_ok=True)
+                    tmp = OUTPUT / f"{kind}.tmp.png"
+                    dst = OUTPUT / f"{kind}.png"
+                    save_uploaded_media(body, kind, tmp)
+                    _replace_file(tmp, dst)
+                    state["record"][f"{kind}_path"] = str(dst.resolve())
+                    _save_state()
+                    self._json(200, _state_payload())
             elif path == "/api/extract":
-                if json.loads(body).get("mode", "local") != "local":
-                    raise ValueError("Only offline local extraction is supported")
                 with lock:
                     if state["scan"] is None:
                         raise ValueError("Import a form first")
-                    record, metadata = extract_local(state["scan"].copy())
+                    scan, generation = state["scan"].copy(), state["generation"]
+                    initial_sig = list(state["signature_crop"])
+                # OCR runs with the lock released so UI polling stays responsive.
+                record, metadata = extract_local(scan)
+                if key := _groq_key():
+                    record, metadata = groq_check.recheck(scan, record, metadata, key)
+                with lock:
+                    if state["generation"] != generation:
+                        raise ValueError("A new form was imported during extraction; extract again")
+                    if "regions" in metadata:
+                        state["regions"] = metadata["regions"]
+                        refined_sig = metadata["regions"].get("signature_path")
+                        if refined_sig and state["signature_crop"] == initial_sig:
+                            state["signature_crop"] = list(refined_sig)
+                            self._regenerate_crops(allow_empty_signature=True)
                     record["photo_path"] = state["record"]["photo_path"]
                     record["signature_path"] = state["record"]["signature_path"]
                     state["record"] = record
@@ -230,6 +301,18 @@ class Handler(BaseHTTPRequestHandler):
                         state["card_color"] = "green"
                     state["extraction"] = metadata
                     _save_state()
+                    self._json(200, _state_payload())
+            elif path == "/api/groq-key":
+                key = str(json.loads(body).get("key", "")).strip()
+                if key and not re.fullmatch(r"[A-Za-z0-9_\-]{20,200}", key):
+                    raise ValueError("That does not look like a Groq API key")
+                with lock:
+                    target = OUTPUT / "groq.json"
+                    if key:
+                        OUTPUT.mkdir(exist_ok=True)
+                        target.write_text(json.dumps({"api_key": key}), "utf-8")
+                    else:
+                        target.unlink(missing_ok=True)
                     self._json(200, _state_payload())
             elif path == "/api/save":
                 data = json.loads(body)
@@ -299,13 +382,20 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._json(500, {"error": f"Operation failed: {exc}"})
 
-    def _regenerate_crops(self) -> None:
+    def _regenerate_crops(self, allow_empty_signature: bool = False) -> None:
         save_photo(state["scan"], tuple(state["photo_crop"]), OUTPUT / "photo.tmp.png")
-        save_signature(state["scan"], tuple(state["signature_crop"]), OUTPUT / "signature.tmp.png")
-        (OUTPUT / "photo.tmp.png").replace(OUTPUT / "photo.png")
-        (OUTPUT / "signature.tmp.png").replace(OUTPUT / "signature.png")
+        _replace_file(OUTPUT / "photo.tmp.png", OUTPUT / "photo.png")
         state["record"]["photo_path"] = str((OUTPUT / "photo.png").resolve())
-        state["record"]["signature_path"] = str((OUTPUT / "signature.png").resolve())
+        try:
+            save_signature(state["scan"], tuple(state["signature_crop"]), OUTPUT / "signature.tmp.png")
+            _replace_file(OUTPUT / "signature.tmp.png", OUTPUT / "signature.png")
+            state["record"]["signature_path"] = str((OUTPUT / "signature.png").resolve())
+        except ValueError:
+            if not allow_empty_signature:
+                raise
+            (OUTPUT / "signature.tmp.png").unlink(missing_ok=True)
+            (OUTPUT / "signature.png").unlink(missing_ok=True)
+            state["record"]["signature_path"] = ""
 
 
 def _edge_path() -> Path | None:

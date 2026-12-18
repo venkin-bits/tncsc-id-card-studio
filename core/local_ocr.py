@@ -1,4 +1,4 @@
-"""Bundled PP-OCRv6 detection/recognition, executed locally with NumPy."""
+"""Bundled PP-OCRv6 detection/recognition, executed locally with ONNX Runtime (CPU)."""
 from __future__ import annotations
 
 import hashlib
@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageFilter
 
-from core.onnx_numpy import NumpySession
+import onnxruntime as ort
 
 MODELS = Path(__file__).resolve().parents[1] / "models"
 MODEL_HASHES = {
@@ -19,12 +19,28 @@ MODEL_HASHES = {
 }
 
 
+class _Session:
+    """FP16 graph behind an FP32 interface, so callers pass and get float32 arrays."""
+
+    def __init__(self, data: bytes):
+        options = ort.SessionOptions()
+        # Fusions break these FP16-converted graphs (extended) or slow them 4-8x (basic, ORT 1.32).
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        options.intra_op_num_threads = 4
+        options.log_severity_level = 3
+        self._session = ort.InferenceSession(data, options, providers=["CPUExecutionProvider"])
+
+    def run(self, array: np.ndarray) -> list[np.ndarray]:
+        return [out.astype(np.float32) for out in self._session.run(None, {"x": array.astype(np.float16)})]
+
+
 @lru_cache(maxsize=2)
-def session(kind: str) -> NumpySession:
+def session(kind: str) -> _Session:
     model = MODELS / kind / "inference.onnx"
-    if not model.is_file() or hashlib.sha256(model.read_bytes()).hexdigest() != MODEL_HASHES[kind]:
+    data = model.read_bytes() if model.is_file() else b""
+    if hashlib.sha256(data).hexdigest() != MODEL_HASHES[kind]:
         raise ValueError(f"Bundled {kind} model is missing or fails its integrity check")
-    return NumpySession(model)
+    return _Session(data)
 
 
 def components(mask: np.ndarray) -> list[tuple[int, int, int, int]]:
@@ -92,7 +108,7 @@ def detect_bounds(image: Image.Image, max_side: int = 768) -> tuple[list[list[in
         bottom = min(image.height, round((y2 + padding) * sy))
         result.append([left, top, right - left, bottom - top])
     result.sort(key=lambda box: (box[1], box[0]))
-    return result, "bundled ONNX / NumPy"
+    return result, "bundled ONNX / ONNX Runtime"
 
 
 def recognition_tensor(image: Image.Image) -> np.ndarray:
@@ -111,6 +127,8 @@ def alphabet() -> dict[int, str]:
 
 
 def recognize_line(image: Image.Image) -> dict:
+    if min(image.size) < 4:
+        return {"text": "", "confidence": 0.0, "unknown_classes": []}
     probabilities = session("rec").run(recognition_tensor(image))[0][0]
     indices = probabilities.argmax(axis=1)
     chars, scores, unknown = [], [], []

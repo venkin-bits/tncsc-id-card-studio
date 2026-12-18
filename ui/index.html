@@ -10,49 +10,123 @@
 </head>
 <body>
   <header class="topbar">
-    <img class="brandmark" src="/assets/logo.png" alt="Temple and paddy emblem">
-    <div class="brandtext"><strong>TNCSC ID Card Studio</strong><small>Chennai South Region · operator review</small></div>
-    <span id="status" class="status">Ready</span>
+    <img id="brandmark" class="brandmark" src="/assets/logo.png" alt="Temple and paddy emblem" onerror="this.onerror=null;this.src='/assets/tncsc_logo.png'">
+    <div class="brandtext"><strong>TNCSC ID Card Studio</strong><small id="privacy-line">Works offline · forms never leave this computer</small></div>
+    <span id="status" class="status" data-tone="ok" role="status" aria-live="polite">Ready</span>
   </header>
+
   <main class="workspace">
-    <section class="panel scan-panel">
-      <div class="panel-head"><div><span class="eyebrow">01 · SOURCE</span><h2>Original form</h2></div><span class="pill">Local</span></div>
+    <!-- 1 · SOURCE -->
+    <section class="panel scan-panel" style="--i:0">
+      <div class="panel-head"><div class="head-title"><span class="step">1</span><h2>Scanned form</h2></div></div>
       <div class="toolbar">
-        <label class="button primary">Import scan<input id="file" type="file" accept="image/png,image/jpeg,application/pdf" hidden></label>
-        <button id="sample" class="button ghost">Load sample form</button>
+        <label class="button primary" tabindex="0">Open scanned form<input id="file" type="file" accept="image/png,image/jpeg,application/pdf" hidden></label>
+        <button id="sample" class="button ghost" type="button">Try a sample</button>
       </div>
-      <div class="zoom-row"><span>Zoom</span><input id="zoom" type="range" min="100" max="260" value="110"><strong id="zoom-value">110%</strong></div>
-      <div id="viewer" class="viewer"><div id="scan-wrap" class="scan-wrap"><img id="scan-image" alt="Imported employee form"><div id="focus-box"></div></div><div id="empty-view" class="empty-view"><span>▧</span><strong>No form loaded</strong><p>Import a JPG, PNG, or single-page PDF to begin.</p></div></div>
-      <p class="panel-hint">Select a field in the review panel to jump to its handwritten area.</p>
+      <div class="zoom-row"><span>Zoom</span><input id="zoom" type="range" min="100" max="260" value="110" aria-label="Zoom"><strong id="zoom-value">110%</strong></div>
+      <div id="viewer" class="viewer">
+        <div id="scan-wrap" class="scan-wrap"><img id="scan-image" alt="Imported employee form"><div id="focus-box"></div></div>
+        <div id="empty-view" class="empty-view">
+          <svg viewBox="0 0 64 64" width="64" height="64" aria-hidden="true"><rect x="12" y="6" width="40" height="52" rx="4" fill="none" stroke="currentColor" stroke-width="2.5"/><path d="M20 20h24M20 30h24M20 40h14" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg>
+          <strong>Drop a scanned form here</strong>
+          <p>or use <b>Open scanned form</b>. JPG, PNG or a one-page PDF. The details are read automatically.</p>
+        </div>
+      </div>
+      <p class="panel-hint">Click any field on the right to highlight it on the form.</p>
     </section>
 
-    <section class="panel review-panel">
-      <div class="panel-head"><div><span class="eyebrow">02 · REVIEW</span><h2>Employee details</h2></div><span class="pill gold">Locked schema</span></div>
+    <!-- 2 · REVIEW -->
+    <section class="panel review-panel" style="--i:1">
+      <div class="panel-head"><div class="head-title"><span class="step">2</span><h2>Check details</h2></div><span id="check-count" class="pill" data-tone="ok">Nothing loaded</span></div>
       <div class="extract-actions">
-        <button id="extract-local" class="button secondary">Extract locally</button>
+        <button id="extract-local" class="button secondary small" type="button"><span class="btn-label">Read the form again</span></button>
       </div>
-      <p id="extraction-note" class="panel-hint">Review every handwritten field before export.</p>
+      <details id="online" class="online">
+        <summary>Online double-check <span id="online-state" class="online-state">Off</span></summary>
+        <p>Fields the computer is unsure about (name, designation, blood group, address) are sent as small image crops to Groq for a second reading. Aadhaar, phone, ECPF, pincode and date of birth never leave this computer.</p>
+        <div class="online-row">
+          <input id="groq-key" type="password" autocomplete="off" placeholder="Paste Groq API key (gsk_…)" aria-label="Groq API key">
+          <button id="groq-save" class="button secondary small" type="button"><span class="btn-label">Turn on</span></button>
+        </div>
+        <button id="groq-remove" class="linkish" type="button" hidden>Turn off and forget the key</button>
+      </details>
+      <p id="extraction-note" class="panel-hint">Open a form and its details are filled in here. Fields marked <b>Check</b> need a second look.</p>
       <label class="section-label" for="card-color">Card colour</label>
-      <select id="card-color" class="card-color">
-        <option value="green">Green · Packer</option>
-        <option value="blue">Blue · Other role</option>
-        <option value="red">Red · Other role</option>
-      </select>
+      <div class="select-wrap">
+        <select id="card-color" class="card-color">
+          <option value="green">Green · Packer</option>
+          <option value="blue">Blue · Other role</option>
+          <option value="red">Red · Other role</option>
+        </select>
+        <span id="color-dot" class="color-dot" aria-hidden="true"></span>
+      </div>
       <form id="employee-form" autocomplete="off"></form>
       <section class="crop-section">
-        <div class="section-title"><h3>Image crops</h3><span>Adjust in source view</span></div>
-        <div class="crop-grid"><div><img id="photo-preview" alt="Cropped employee photo"><strong>Photo</strong></div><div><img id="signature-preview" alt="Cleaned signature"><strong>Signature</strong></div></div>
+        <div class="section-title"><h3>Photo and signature</h3><span>Adjust in source view</span></div>
+        <div class="crop-grid">
+          <div class="crop-tile"><img id="photo-preview" alt="Employee photo"><strong>Photo</strong></div>
+          <div class="crop-tile"><img id="signature-preview" alt="Signature"><strong>Signature</strong></div>
+        </div>
+        <div class="replace-row">
+          <button id="photo-replace" class="button ghost small" type="button">Replace photo</button>
+          <button id="signature-replace" class="button ghost small" type="button">Replace signature</button>
+        </div>
+        <input id="photo-upload" type="file" accept="image/*" hidden>
+        <input id="signature-upload" type="file" accept="image/*" hidden>
+        <p id="override-note" class="override-note" hidden>Replacement saved locally for both preview and export.</p>
         <div id="crop-controls"></div>
       </section>
-      <div class="save-bar"><button id="save" type="button" class="button primary">Save reviewed details</button><span id="save-state">Changes save automatically</span></div>
+      <div class="save-bar"><button id="save" type="button" class="button primary"><span class="btn-label">Save reviewed details</span></button><span id="save-state">Changes save automatically</span></div>
     </section>
 
-    <section class="panel card-panel">
-      <div class="panel-head"><div><span class="eyebrow">03 · OUTPUT</span><h2>Card preview</h2></div><span class="pill">CR-80 · 300 DPI</span></div>
-      <div class="card-stack"><div class="card-item"><span>FRONT</span><img id="front-card" alt="Live front of employee ID card"></div><div class="card-item"><span>BACK</span><img id="back-card" alt="Live back of employee ID card"></div></div>
-      <div class="export-section"><h3>Print files</h3><p>53.98 × 85.60 mm portrait · two-page PDF or separate 300 DPI PNGs</p><button id="export-pdf" class="button primary full">Export print-ready PDF</button><div class="export-row"><button id="export-front" class="button secondary">Front PNG</button><button id="export-back" class="button secondary">Back PNG</button></div></div>
-      <div id="issue-panel" class="issue-panel"><strong>Before printing</strong><p>Import a form and complete the review fields.</p></div>
+    <!-- 3 · OUTPUT -->
+    <section class="panel card-panel" style="--i:2">
+      <div class="panel-head"><div class="head-title"><span class="step">3</span><h2>Print card</h2></div><span class="pill">CR-80 · 300 DPI</span></div>
+
+      <div id="stage" class="stage" data-view="flip" data-side="front">
+        <div class="stage-bar">
+          <div class="seg" role="radiogroup" aria-label="Preview mode">
+            <label><input type="radio" name="view" value="flip" checked><span>Flip</span></label>
+            <label><input type="radio" name="view" value="both"><span>Both sides</span></label>
+            <label><input type="radio" name="view" value="proof"><span>Print proof</span></label>
+          </div>
+          <span id="demo-chip" class="demo-chip" hidden>Demo data</span>
+        </div>
+
+        <div id="card-scene" class="card-scene">
+          <div id="flipper" class="flipper">
+            <div class="face face-front"><div id="front-mount" class="card-mount"></div></div>
+            <div class="face face-back"><div id="back-mount" class="card-mount"></div></div>
+          </div>
+        </div>
+
+        <div id="proof" class="proof" hidden>
+          <figure><img id="front-card" alt="Print render of the card front"><figcaption>Front · print render</figcaption></figure>
+          <figure><img id="back-card" alt="Print render of the card back"><figcaption>Back · print render</figcaption></figure>
+        </div>
+
+        <div class="stage-foot">
+          <div class="side-tabs" role="tablist" aria-label="Card side">
+            <button id="tab-front" class="side-tab" role="tab" aria-selected="true" type="button">Front</button>
+            <button id="tab-back" class="side-tab" role="tab" aria-selected="false" type="button">Back</button>
+          </div>
+          <button id="flip" class="button flip-btn" type="button" aria-label="Turn the card over">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M4 12a8 8 0 0 1 13.7-5.6L20 8.7M20 4v4.7h-4.7M20 12a8 8 0 0 1-13.7 5.6L4 15.3M4 20v-4.7h4.7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span class="btn-label">Turn over</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="issue-panel" class="issue-panel"><strong>Before printing</strong><p>Open a form and check its details.</p></div>
+      <div class="export-section export-bar">
+        <button id="export-pdf" class="button primary full" type="button"><span class="btn-label">Save print-ready PDF</span></button>
+        <div class="export-row">
+          <button id="export-front" class="button ghost small" type="button"><span class="btn-label">Front PNG</span></button>
+          <button id="export-back" class="button ghost small" type="button"><span class="btn-label">Back PNG</span></button>
+        </div>
+      </div>
     </section>
   </main>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

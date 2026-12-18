@@ -1,7 +1,8 @@
-"""Portrait CR-80 card faces based on the supplied TNCSC reference."""
+"""Portrait CR-80 card faces matching the TNCSC studio layout."""
 from __future__ import annotations
 
 import io
+import re
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -25,35 +26,23 @@ def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     return ImageFont.load_default(size=size)
 
 
-def _base(color: str) -> tuple[Image.Image, ImageDraw.ImageDraw, str]:
+def _load_emblem(name: str, fallback: Path, size: tuple[int, int]) -> Image.Image:
+    assets = Path(__file__).resolve().parents[1] / "assets"
+    path = assets / "card" / name
+    if not path.is_file():
+        path = fallback
+    with Image.open(path) as source:
+        emblem = source.convert("RGBA")
+    return ImageOps.contain(emblem, size, method=Image.Resampling.LANCZOS)
+
+
+def _base(color: str, header_height: int) -> tuple[Image.Image, ImageDraw.ImageDraw, str]:
     if color not in COLORS:
         color = "blue"
     primary = COLORS[color]
     image = Image.new("RGB", (WIDTH, HEIGHT), "white")
     draw = ImageDraw.Draw(image)
-    draw.rectangle((7, 7, WIDTH - 8, HEIGHT - 8), outline="#242424", width=3)
-    draw.rectangle((9, 9, WIDTH - 10, 222), fill=primary)
-    draw.rectangle((9, 215, WIDTH - 10, 224), fill=primary)
-    assets = Path(__file__).resolve().parents[1] / "assets"
-    logo_path = assets / "logo.png"
-    if not logo_path.exists():
-        logo_path = assets / "tncsc_logo.png"
-    with Image.open(logo_path) as source:
-        logo = source.convert("RGBA")
-    logo.thumbnail((102, 102), Image.Resampling.LANCZOS)
-    pad = Image.new("RGBA", (112, 112), "white")
-    pad.alpha_composite(logo, ((112 - logo.width) // 2, (112 - logo.height) // 2))
-    image.paste(pad.convert("RGB"), (28, 48))
-    center = WIDTH // 2 + 48
-    heading = ("TAMIL NADU CIVIL", "SUPPLIES CORPORATION", "CHENNAI - NORTH",
-               "9, Conron Smith Road,", "Gopalapuram, Chennai - 600 086.",
-               "Ph : 2835 1504 / 14 / 65")
-    sizes = (22, 21, 18, 16, 15, 15)
-    y = 49
-    for text, size in zip(heading, sizes):
-        font = _font(size, True)
-        draw.text((center, y), text, fill="white", font=font, anchor="mt")
-        y += 25 if size > 18 else 21
+    draw.rectangle((0, 0, WIDTH - 1, header_height), fill=primary)
     return image, draw, primary
 
 
@@ -73,6 +62,21 @@ def _center(draw: ImageDraw.ImageDraw, value: str, y: int, max_width: int, size:
     draw.text((WIDTH // 2, y), value, fill=color, font=font, anchor="mt")
 
 
+def _wrap(draw: ImageDraw.ImageDraw, text: str, max_width: int, font: ImageFont.FreeTypeFont) -> list[str]:
+    lines: list[str] = []
+    line = ""
+    for word in text.split():
+        cand = f"{line} {word}" if line else word
+        if line and draw.textbbox((0, 0), cand, font=font)[2] > max_width:
+            lines.append(line)
+            line = word
+        else:
+            line = cand
+    if line:
+        lines.append(line)
+    return lines
+
+
 def _safe_asset(path: str, output_dir: Path) -> Image.Image | None:
     if not path:
         return None
@@ -86,70 +90,138 @@ def _safe_asset(path: str, output_dir: Path) -> Image.Image | None:
         return None
 
 
+def _fmt_dob(value: str) -> str:
+    return value.replace("/", ".")
+
+
+def _fmt_blood(value: str) -> str:
+    m = re.fullmatch(r"([A-Za-z0-9]+)\s*([+-])\s*ve", value.strip(), re.I)
+    return f"\u2018{m[1].upper()}\u2019 {m[2]}ve" if m else value
+
+
+def _fmt_aadhaar(value: str) -> str:
+    digits = re.sub(r"\s+", "", value)
+    return f"{digits[:4]} {digits[4:8]} {digits[8:]}" if re.fullmatch(r"\d{12}", digits) else value
+
+
+def _with_tag(value: str, tag: str) -> str:
+    return value if re.search(rf"\(\s*{tag}\s*\)", value, re.I) else f"{value} ({tag})"
+
+
 def render_front(record: dict[str, str], output_dir: Path,
                  card_color: str = "blue") -> Image.Image:
     record = coerce_record(record)
-    image, draw, primary = _base(card_color)
+    image, draw, primary = _base(card_color, 220)
+    assets = Path(__file__).resolve().parents[1] / "assets"
+    fallback = assets / "logo.png"
+    if not fallback.exists():
+        fallback = assets / "tncsc_logo.png"
+    left_emblem = _load_emblem("emblem_left.png", fallback, (114, 129))
+    right_emblem = _load_emblem("emblem_right.png", fallback, (105, 118))
+    image.paste(left_emblem, (29, 46), left_emblem)
+    image.paste(right_emblem, (WIDTH - 29 - right_emblem.width, 53), right_emblem)
+
+    heading = (
+        "TAMIL NADU CIVIL", "SUPPLIES CORPORATION", "CHENNAI - NORTH",
+        "9, Conron Smith Road,", "Gopalapuram, Chennai - 600 086.",
+        "Ph : 2835 1504 / 14 / 65",
+    )
+    y = 42
+    for text, size in zip(heading, (21, 20, 19, 18, 17, 17)):
+        draw.text((WIDTH // 2, y), text, fill="white", font=_font(size, True), anchor="mt")
+        y += 25
+
+    pw, ph, radius = 230, 308, 14
+    px, py = (WIDTH - pw) // 2, 248
     photo = _safe_asset(record["photo_path"], output_dir)
     if photo:
-        photo = ImageOps.fit(photo.convert("RGB"), (260, 300))
-        image.paste(photo, ((WIDTH - 260) // 2, 253))
-    draw.rectangle(((WIDTH - 264) // 2, 251, (WIDTH + 264) // 2, 557),
-                   outline=primary, width=5)
-    y = 565
-    for value, size in ((record["name"], 31), (record["designation"], 29),
-                        (f"ECPF No. : {record['ecpf_no']}" if record["ecpf_no"] else "ECPF No. : —", 29)):
-        _center(draw, value, y, WIDTH - 38, size, primary)
-        y += 51
-    # Authority area is separate from the holder's signature on the back.
-    bar_y = HEIGHT - 139
-    draw.rectangle((9, bar_y, WIDTH - 10, bar_y + 28), fill=primary)
-    draw.text((WIDTH // 2, bar_y + 2), "Issuing Authority", fill="white",
-              font=_font(17, True), anchor="mt")
-    draw.text((WIDTH - 26, bar_y + 39), "DRO / Senior Regional Manager",
-              fill=primary, font=_font(17), anchor="rt")
+        fitted = ImageOps.fit(photo.convert("RGB"), (pw, ph), method=Image.Resampling.LANCZOS)
+        mask = Image.new("L", (pw, ph), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, pw - 1, ph - 1), radius=radius, fill=255)
+        image.paste(fitted, (px, py), mask)
+    draw.rounded_rectangle((px - 2, py - 2, px + pw + 1, py + ph + 1),
+                           radius=radius + 2, outline=primary, width=4)
+
+    y = 584
+    ecpf = f"ECPF No. : {record['ecpf_no']}" if record["ecpf_no"] else "ECPF No. : —"
+    for value, size in ((record["name"], 35), (record["designation"], 34), (ecpf, 33)):
+        _center(draw, value, y, WIDTH - 44, size, primary)
+        y += 61
+
+    auth_sig = assets / "authority_signature.png"
+    if not auth_sig.is_file():
+        auth_sig = assets / "card" / "default_signature.png"
+    if auth_sig.is_file():
+        with Image.open(auth_sig) as source:
+            sig = source.convert("RGBA")
+        sig.thumbnail((182, 72), Image.Resampling.LANCZOS)
+        image.paste(sig, (WIDTH - sig.width - 52, 818), sig)
+
+    bar_y = 894
+    draw.rectangle((0, bar_y, WIDTH - 1, bar_y + 38), fill=primary)
+    draw.text((WIDTH - 52, bar_y + 8), "Issuing Authority", fill="white",
+              font=_font(22, True), anchor="rt")
+    draw.text((WIDTH - 36, bar_y + 49), "DRO / Senior Regional Manager",
+              fill=primary, font=_font(23), anchor="rt")
+    draw.rectangle((7, 7, WIDTH - 8, HEIGHT - 8), outline="#242424", width=3)
     return image
 
 
 def render_back(record: dict[str, str], output_dir: Path,
                 card_color: str = "blue") -> Image.Image:
     record = coerce_record(record)
-    image, draw, primary = _base(card_color)
-    # Back has a shallow top band in the sample card rather than the full front heading.
-    draw.rectangle((9, 9, WIDTH - 10, 100), fill=primary)
-    draw.rectangle((9, 101, WIDTH - 10, 224), fill="white")
+    image, draw, primary = _base(card_color, 104)
 
-    def row(label, value, y, height=42, label_size=19, value_size=20):
-        draw.text((45, y), label, fill="#303030", font=_font(label_size))
-        draw.text((202, y), ":", fill="#303030", font=_font(label_size))
-        _fit(draw, value or "—", (226, y), WIDTH - 255, value_size, fill=primary)
+    def row(label: str, value: str, y: int) -> None:
+        draw.text((51, y), label, fill="#333233", font=_font(28))
+        draw.text((262, y), ":", fill="#414041", font=_font(28))
+        _fit(draw, value or "—", (286, y), WIDTH - 314, 28, fill=primary)
 
-    address = [record[key] for key in ("address_line1", "address_line2", "address_taluk",
-                                      "address_district", "address_pincode") if record[key]]
-    row("Address", address[0] if address else "", 127, 43)
-    for index, line in enumerate(address[1:5]):
-        _fit(draw, line, (226, 165 + index * 37), WIDTH - 255, 18, fill=primary)
-    y = max(342, 175 + len(address[1:5]) * 37)
-    row("Contact No.", " / ".join(filter(None, (record["contact_no1"], record["contact_no2"]))),
-        y, 83)
-    row("Blood Group", record["blood_group"], y + 70, 82)
-    row("Date of Birth", record["dob"], y + 140, 82)
-    row("Aadhar No.", record["aadhaar_no"], y + 210, 84)
+    parts = []
+    if record["address_line1"]:
+        parts.append(record["address_line1"].rstrip(",.") + ",")
+    if record["address_line2"]:
+        parts.append(record["address_line2"].rstrip(",.") + ",")
+    if record["address_taluk"]:
+        parts.append(_with_tag(record["address_taluk"].rstrip(",."), "tk") + ",")
+    if record["address_district"]:
+        parts.append(_with_tag(record["address_district"].rstrip(",."), "dt") + ",")
+    addr_font = _font(27)
+    lines = [line for part in parts for line in _wrap(draw, part, WIDTH - 314, addr_font)]
+    if record["address_pincode"]:
+        lines.append(f"Pincode : {record['address_pincode']}.")
+    lines = lines[:7]
+
+    draw.text((51, 149), "Address", fill="#333233", font=_font(28))
+    draw.text((262, 149), ":", fill="#414041", font=_font(28))
+    pitch = 33 if len(lines) > 6 else 36
+    if lines:
+        for index, line in enumerate(lines):
+            _fit(draw, line, (286, 149 + index * pitch), WIDTH - 314, 27, fill=primary)
+    else:
+        _fit(draw, "—", (286, 149), WIDTH - 314, 27, fill=primary)
+
+    row("Contact No.", ", ".join(filter(None, (record["contact_no1"], record["contact_no2"]))), 392)
+    row("Blood Group", _fmt_blood(record["blood_group"]) if record["blood_group"] else "", 496)
+    row("Date of Birth", _fmt_dob(record["dob"]) if record["dob"] else "", 565)
+    row("Aadhar No.", _fmt_aadhaar(record["aadhaar_no"]) if record["aadhaar_no"] else "", 634)
+
     signature = _safe_asset(record["signature_path"], output_dir)
-    sig_y = HEIGHT - 245
     if signature:
-        signature.thumbnail((300, 82), Image.Resampling.LANCZOS)
-        x = WIDTH - signature.width - 36
-        image.paste(signature, (x, sig_y), signature if signature.mode == "RGBA" else None)
-    draw.text((WIDTH - 33, HEIGHT - 157), "Holder's Signature", fill=primary,
-              font=_font(16, True), anchor="rt")
-    draw.rectangle((9, HEIGHT - 127, WIDTH - 10, HEIGHT - 9), fill=primary)
-    draw.text((WIDTH // 2, HEIGHT - 107),
+        signature.thumbnail((290, 74), Image.Resampling.LANCZOS)
+        image.paste(signature, (WIDTH - signature.width - 52, 780),
+                    signature if signature.mode == "RGBA" else None)
+    draw.text((WIDTH - 52, 862), "Holder\u2019s Signature", fill=primary,
+              font=_font(22, True), anchor="rt")
+
+    draw.rectangle((0, 891, WIDTH - 1, HEIGHT - 1), fill=primary)
+    draw.text((WIDTH // 2, 916),
               "The responsibility of a preservation of the I.D.",
-              fill="white", font=_font(15, True), anchor="mt")
-    draw.text((WIDTH // 2, HEIGHT - 84),
+              fill="white", font=_font(20, True), anchor="mt")
+    draw.text((WIDTH // 2, 947),
               "Card is on the Card Holder It is not Transferable",
-              fill="white", font=_font(15, True), anchor="mt")
+              fill="white", font=_font(20, True), anchor="mt")
+    draw.rectangle((7, 7, WIDTH - 8, HEIGHT - 8), outline="#242424", width=3)
     return image
 
 

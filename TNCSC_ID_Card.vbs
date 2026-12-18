@@ -1,11 +1,12 @@
 Option Explicit
-Dim shell, fso, root, pythonw, fallback, command
+Dim shell, fso, root, pythonw, command
 Set shell = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
 root = fso.GetParentFolderName(WScript.ScriptFullName)
-pythonw = shell.ExpandEnvironmentStrings("%USERPROFILE%") & "\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\pythonw.exe"
+pythonw = root & "\.venv\Scripts\pythonw.exe"
 If Not fso.FileExists(pythonw) Then
-    MsgBox "The bundled Python runtime is unavailable.", 16, "TNCSC ID Card Studio"
+    MsgBox "TNCSC ID Card Studio is not set up yet." & vbCrLf & vbCrLf & _
+           "Double-click Setup.bat in this folder once, then open the app again.", 48, "TNCSC ID Card Studio"
     WScript.Quit 1
 End If
 shell.CurrentDirectory = root
