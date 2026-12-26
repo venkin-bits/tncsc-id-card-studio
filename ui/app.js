@@ -17,7 +17,6 @@
   ];
 
   const state = {
-    spec: null,
     queue: { items: [], active_id: null, settings: {}, effective_export_dir: "" },
     filter: "ALL",
     zoom: 1,
@@ -28,6 +27,8 @@
     lastSavedFile: "",
     lastSavedDir: "",
     drag: null,
+    drafts: {}, // item id -> fields typed but not yet stored by the server
+    formId: null, // item whose values the form is showing
   };
 
   const $ = (id) => document.getElementById(id);
@@ -118,136 +119,91 @@
     return state.queue.items.find((x) => x.id === state.queue.active_id) || null;
   }
 
-  function resolveColor(designation, fallback) {
-    const upper = String(designation || "").toUpperCase();
-    if (/\b(?:DEPUTY\s+)?MANAGER\b|\bDEPUTY\s+COLLECTOR\b/.test(upper)) return "red";
-    if (/\b(?:SUPERINTENDENT|SUPDT)\b/.test(upper)) return "blue";
-    if (/\b(?:BILL\s*CLERK|PACKER|(?:JUNIOR\s+)?ASSISTANT|ASST)\b|(?<![A-Z0-9])J\.?\s*A\.?(?![A-Z0-9])/.test(upper)) return "green";
-    return fallback && state.spec && state.spec.colors && state.spec.colors[fallback] ? fallback : "blue";
+  // Every server reply goes through here, so it can never wipe unsaved typing.
+  function setQueue(queue) {
+    if ((queue.rev || 0) < (state.queue.rev || 0)) return; // a slow, older reply
+    state.queue = { ...queue, effective_export_dir: queue.effective_export_dir || state.queue.effective_export_dir };
+    for (const item of state.queue.items) {
+      Object.assign(item.record, state.drafts[item.id]);
+      if (state.drag && state.drag.id === item.id) item[`${state.drag.kind}_crop`] = state.drag.next;
+    }
   }
 
-  function renderCards(item) {
-    if (!state.spec) return;
-    const w = state.spec.width || 673;
-    const h = state.spec.height || 1028;
-    const f = state.spec.front;
-    const b = state.spec.back;
-    const rec = (item && item.record) || {};
-    const branch = (item && item.branch) || "north";
-    const colorKey = resolveColor(rec.designation, item && item.card_color);
-    const theme = (state.spec.colors && state.spec.colors[colorKey]) || "#291a5f";
-    const branchMeta = (state.spec.branches && state.spec.branches[branch]) || state.spec.branches.north;
-    const photoUrl = item ? `/api/media/${item.id}/photo?t=${encodeURIComponent(item.updated_at || "")}` : "";
-    const sigUrl = item ? `/api/media/${item.id}/signature?t=${encodeURIComponent(item.updated_at || "")}` : "";
-    const sigFile = `/assets/card/${branchMeta.signature}`;
+  let draftTimer = 0;
+  function scheduleDraftSave() {
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(() => {
+      flushDrafts().then(render, (err) => setStatus(`Not saved yet: ${err.message}`));
+    }, 500);
+  }
 
-    const issuerSvg = f.issuer_lines
-      .map((line) => {
-        const text = line.is_branch_line ? branchMeta.region_line : line.text;
-        return `<text x="${w / 2}" y="${line.y}" text-anchor="middle" dominant-baseline="hanging" fill="#ffffff" font-family="Arial, Liberation Sans, sans-serif" font-size="${line.size}" font-weight="${line.bold ? 700 : 400}">${esc(text)}</text>`;
-      })
-      .join("");
+  // Sends only what changed, so a save can't blank out values OCR has just filled in.
+  async function postSave(item, extra = {}) {
+    const sent = { ...state.drafts[item.id] };
+    const res = await api("/api/queue/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: item.id,
+        record: sent,
+        ...extra,
+      }),
+    });
+    const data = await res.json();
+    const draft = state.drafts[item.id] || {};
+    // Keep anything typed while the request was on its way.
+    for (const key of Object.keys(draft)) if (draft[key] === sent[key]) delete draft[key];
+    if (!Object.keys(draft).length) delete state.drafts[item.id];
+    setQueue(data.queue);
+    return data.item;
+  }
 
-    const authLines = branchMeta.authority || [];
-    const authSvg =
-      authLines.length === 1
-        ? `<text x="${f.authority_single.center_x}" y="${f.authority_single.y}" text-anchor="middle" dominant-baseline="middle" fill="#111827" font-family="Arial, Liberation Sans, sans-serif" font-size="${f.authority_single.size}" font-weight="700">${esc(authLines[0])}</text>`
-        : authLines
-            .map(
-              (ln, i) =>
-                `<text x="${f.authority_multi.center_x}" y="${f.authority_multi.start_y + i * f.authority_multi.line_gap}" text-anchor="middle" dominant-baseline="middle" fill="#111827" font-family="Arial, Liberation Sans, sans-serif" font-size="${f.authority_multi.size}" font-weight="700">${esc(ln)}</text>`
-            )
-            .join("");
+  async function flushDrafts() {
+    clearTimeout(draftTimer);
+    for (const id of Object.keys(state.drafts)) {
+      const item = state.queue.items.find((x) => x.id === id);
+      if (item) await postSave(item);
+      else delete state.drafts[id];
+    }
+  }
 
-    const lcx = f.emblem_left.x + f.emblem_left.width / 2;
-    const lcy = f.emblem_left.y + f.emblem_left.height / 2;
-    const lr = f.emblem_left.badge_radius || Math.max(f.emblem_left.width, f.emblem_left.height) * 0.54;
-    const safeMm = Number(state.spec.safe_margin_mm || 0);
-    const mmW = Number(state.spec.mm_width || 57);
-    const mmH = Number(state.spec.mm_height || 87);
-    const wrapSafe = (inner) => {
-      if (safeMm <= 0) return inner;
-      const mx = (safeMm / mmW) * w;
-      const my = (safeMm / mmH) * h;
-      const sx = (w - 2 * mx) / w;
-      const sy = (h - 2 * my) / h;
-      return `<rect width="${w}" height="${h}" fill="#ffffff"/><g transform="translate(${mx.toFixed(2)},${my.toFixed(2)}) scale(${sx.toFixed(6)},${sy.toFixed(6)})">${inner}</g>`;
-    };
+  async function selectItem(id) {
+    await flushDrafts();
+    const res = await api("/api/queue/select", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    setQueue(await res.json());
+  }
 
-    const frontInner = `
-      <defs>
-        <clipPath id="front-photo-clip">
-          <rect x="${f.photo.x}" y="${f.photo.y}" width="${f.photo.width}" height="${f.photo.height}" rx="${f.photo.radius}"/>
-        </clipPath>
-      </defs>
-      <rect width="${w}" height="${h}" fill="#ffffff"/>
-      <rect x="0" y="0" width="${w}" height="${f.header_height}" fill="${theme}"/>
-      <circle cx="${lcx}" cy="${lcy}" r="${lr}" fill="#ffffff"/>
-      <rect x="${f.emblem_right.x - 6}" y="${f.emblem_right.y - 6}" width="${f.emblem_right.width + 12}" height="${f.emblem_right.height + 12}" rx="10" fill="#ffffff"/>
-      <image href="/assets/card/${f.emblem_left.asset}" x="${f.emblem_left.x + 3}" y="${f.emblem_left.y + 4}" width="${f.emblem_left.width - 6}" height="${f.emblem_left.height - 8}" preserveAspectRatio="xMidYMid meet"/>
-      <image href="/assets/card/${f.emblem_right.asset}" x="${f.emblem_right.x + 2}" y="${f.emblem_right.y + 2}" width="${f.emblem_right.width - 4}" height="${f.emblem_right.height - 4}" preserveAspectRatio="xMidYMid meet"/>
-      ${issuerSvg}
-      <rect x="${f.photo.x}" y="${f.photo.y}" width="${f.photo.width}" height="${f.photo.height}" rx="${f.photo.radius}" fill="#f1f5f9" stroke="${theme}" stroke-width="${f.photo.stroke_width}"/>
-      ${photoUrl ? `<image href="${photoUrl}" x="${f.photo.x}" y="${f.photo.y}" width="${f.photo.width}" height="${f.photo.height}" preserveAspectRatio="xMidYMid slice" clip-path="url(#front-photo-clip)"/>` : ""}
-      <text x="${w / 2}" y="${f.name_y}" text-anchor="middle" dominant-baseline="hanging" fill="${theme}" font-family="Arial, Liberation Sans, sans-serif" font-size="${f.name_size}" font-weight="700">${esc(rec.name || "EMPLOYEE NAME")}</text>
-      <text x="${w / 2}" y="${f.designation_y}" text-anchor="middle" dominant-baseline="hanging" fill="#111827" font-family="Arial, Liberation Sans, sans-serif" font-size="${f.designation_size}" font-weight="700">${esc(rec.designation || "DESIGNATION")}</text>
-      <text x="${w / 2}" y="${f.ecpf_y}" text-anchor="middle" dominant-baseline="hanging" fill="#111827" font-family="Arial, Liberation Sans, sans-serif" font-size="${f.ecpf_size}" font-weight="700">ECPF NO: ${esc(rec.ecpf_no || "—")}</text>
-      <image href="${esc(sigFile)}" x="${f.authority_signature.x}" y="${f.authority_signature.y}" width="${f.authority_signature.width}" height="${f.authority_signature.height}" preserveAspectRatio="xMidYMid meet"/>
-      <rect x="0" y="${f.authority_bar.y}" width="${w}" height="${f.authority_bar.height}" fill="${theme}"/>
-      <text x="${f.authority_bar.right_x}" y="${f.authority_bar.y + f.authority_bar.height / 2}" text-anchor="end" dominant-baseline="middle" fill="#ffffff" font-family="Arial, Liberation Sans, sans-serif" font-size="${f.authority_bar.size}" font-weight="700">${esc(f.authority_bar.label)}</text>
-      ${authSvg}`;
-
-    $("svg-front").innerHTML = `<svg viewBox="0 0 ${w} ${h}" xmlns="http://www.w3.org/2000/svg">${wrapSafe(frontInner)}</svg>`;
-
-    const addrLines = [
-      rec.address_line1,
-      rec.address_line2,
-      rec.address_taluk ? `${rec.address_taluk} (Tk)` : "",
-      rec.address_district ? `${rec.address_district}${rec.address_pincode ? ` - ${rec.address_pincode}` : ""}` : rec.address_pincode,
-    ].filter(Boolean);
-    const contact = [rec.contact_no1, rec.contact_no2].filter(Boolean).join(" / ") || "—";
-
-    const backRowsSvg = b.rows
-      .map((row) => {
-        const label = `<text x="${b.label_x}" y="${row.y}" dominant-baseline="hanging" fill="#111827" font-family="Arial, Liberation Sans, sans-serif" font-size="${b.font_size}" font-weight="700">${esc(row.label)}</text><text x="${b.colon_x}" y="${row.y}" dominant-baseline="hanging" fill="#111827" font-family="Arial, Liberation Sans, sans-serif" font-size="${b.font_size}" font-weight="700">:</text>`;
-        if (row.key === "address") {
-          return (
-            label +
-            addrLines
-              .map(
-                (ln, idx) =>
-                  `<text x="${b.value_x}" y="${row.y + idx * b.address_line_pitch}" dominant-baseline="hanging" fill="#111827" font-family="Arial, Liberation Sans, sans-serif" font-size="${b.font_size - 2}">${esc(ln)}</text>`
-              )
-              .join("")
-          );
-        }
-        const val =
-          row.key === "contact"
-            ? contact
-            : row.key === "blood_group"
-              ? rec.blood_group || "—"
-              : row.key === "dob"
-                ? rec.dob || "—"
-                : rec.aadhaar_no || "—";
-        return label + `<text x="${b.value_x}" y="${row.y}" dominant-baseline="hanging" fill="#111827" font-family="Arial, Liberation Sans, sans-serif" font-size="${b.font_size}">${esc(val)}</text>`;
-      })
-      .join("");
-
-    const backInner = `
-      <rect width="${w}" height="${h}" fill="#ffffff"/>
-      <rect x="0" y="0" width="${w}" height="${b.header_height}" fill="${theme}"/>
-      ${backRowsSvg}
-      ${sigUrl ? `<image href="${sigUrl}" x="${b.holder_signature.x}" y="${b.holder_signature.y}" width="${b.holder_signature.width}" height="${b.holder_signature.height}" preserveAspectRatio="xMidYMid meet"/>` : ""}
-      <text x="${b.holder_signature_label.x}" y="${b.holder_signature_label.y}" text-anchor="end" dominant-baseline="hanging" fill="#111827" font-family="Arial, Liberation Sans, sans-serif" font-size="${b.holder_signature_label.size}" font-weight="700">${esc(b.holder_signature_label.text)}</text>
-      <rect x="0" y="${b.footer_bar.y}" width="${w}" height="${b.footer_bar.height}" fill="${theme}"/>
-      ${b.footer_lines
-        .map(
-          (ln) =>
-            `<text x="${w / 2}" y="${ln.y}" text-anchor="middle" dominant-baseline="hanging" fill="#ffffff" font-family="Arial, Liberation Sans, sans-serif" font-size="${ln.size}" font-weight="700">${esc(ln.text)}</text>`
-        )
-        .join("")}`;
-
-    $("svg-back").innerHTML = `<svg viewBox="0 0 ${w} ${h}" xmlns="http://www.w3.org/2000/svg">${wrapSafe(backInner)}</svg>`;
+  // The preview is the same drawing the server exports, so the two cannot differ.
+  let previewKey = "";
+  let previewBusy = false;
+  async function renderCards(item) {
+    const body = JSON.stringify(
+      item ? { id: item.id, record: item.record, branch: item.branch, card_color: item.card_color, v: item.updated_at } : {}
+    );
+    if (previewBusy || body === previewKey) return; // when busy, the running request re-checks below
+    previewBusy = true;
+    previewKey = body;
+    try {
+      const res = await api("/api/preview", { method: "POST", headers: { "Content-Type": "application/json" }, body });
+      const card = await res.json();
+      const now = activeItem();
+      if ((now && now.id) === (item && item.id)) {
+        $("svg-front").innerHTML = card.front;
+        $("svg-back").innerHTML = card.back;
+        if (item) $("card-color").value = card.card_color;
+      }
+    } catch (err) {
+      previewKey = "";
+      setStatus(`Preview not updated: ${err.message}`);
+      return;
+    } finally {
+      previewBusy = false;
+    }
+    renderCards(activeItem()); // catch up with anything typed meanwhile
   }
 
   function buildForm() {
@@ -269,7 +225,9 @@
         const item = activeItem();
         if (!item) return;
         item.record[input.dataset.field] = input.value;
+        (state.drafts[item.id] ||= {})[input.dataset.field] = input.value;
         renderCards(item);
+        scheduleDraftSave();
       });
       input.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.isComposing) {
@@ -280,7 +238,11 @@
         }
       });
       input.addEventListener("focus", () => highlightRegion(input.dataset.field));
-      input.addEventListener("blur", () => ($("region-highlight").hidden = true));
+      input.addEventListener("blur", () => {
+        $("region-highlight").hidden = true;
+        const item = activeItem();
+        if (item && item.id === state.formId) input.value = item.record[input.dataset.field] || "";
+      });
     });
   }
 
@@ -372,20 +334,17 @@
     return constrainBox([x, y, w, h]);
   }
 
-  async function persistCrops() {
-    const item = activeItem();
-    if (!item) return;
+  async function persistCrop(drag) {
     const res = await api("/api/crops", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        id: item.id,
-        photo_crop: item.photo_crop,
-        signature_crop: item.signature_crop,
+        id: drag.id,
+        [`${drag.kind}_crop`]: drag.next,
       }),
     });
     const data = await res.json();
-    state.queue = data.queue;
+    setQueue(data.queue);
     render();
   }
 
@@ -399,11 +358,14 @@
       $("scan-stage").classList.add("dragging");
       const handle = e.target.dataset.handle || "move";
       state.drag = {
+        id: item.id,
+        next: null,
         kind: el.dataset.kind,
         handle,
         start: clientToFrac(e),
         box: [...(el.dataset.kind === "photo" ? item.photo_crop : item.signature_crop)],
       };
+      state.drag.next = state.drag.box;
     });
     el.addEventListener("pointermove", (e) => {
       if (!state.drag || state.drag.kind !== el.dataset.kind) return;
@@ -420,13 +382,16 @@
       }
       if (state.drag.kind === "photo") item.photo_crop = next;
       else item.signature_crop = next;
+      state.drag.next = next;
       applyBox(el, next);
     });
     el.addEventListener("pointerup", () => {
-      if (!state.drag) return;
+      const drag = state.drag;
+      if (!drag) return;
       state.drag = null;
       $("scan-stage").classList.remove("dragging");
-      persistCrops().catch((err) => setStatus(err.message));
+      if (drag.next === drag.box) return; // a click, not a move
+      persistCrop(drag).catch((err) => setStatus(err.message));
     });
   }
 
@@ -471,15 +436,14 @@
 
     $("queue-list").querySelectorAll(".queue-item").forEach((el) => {
       el.addEventListener("click", async () => {
-        const res = await api("/api/queue/select", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id: el.dataset.id }),
-        });
-        state.queue = await res.json();
-        clearFieldErrors();
-        hideDownloadFeedback();
-        render();
+        try {
+          await selectItem(el.dataset.id);
+          clearFieldErrors();
+          hideDownloadFeedback();
+          render();
+        } catch (err) {
+          setStatus(err.message);
+        }
       });
     });
   }
@@ -495,6 +459,10 @@
     $("btn-save-review").disabled = disabled;
     $("btn-download-svg").disabled = disabled;
     $("btn-download-jpg").disabled = disabled;
+
+    // Only protect the field being typed in while the same form stays open.
+    const sameForm = Boolean(item) && state.formId === item.id;
+    state.formId = item ? item.id : null;
 
     if (!item) {
       $("scan-empty").hidden = false;
@@ -524,7 +492,7 @@
 
     FIELDS.forEach(([key]) => {
       const el = $(`f-${key}`);
-      if (el && document.activeElement !== el) {
+      if (el && !(sameForm && document.activeElement === el)) {
         el.value = (item.record && item.record[key]) || "";
       }
     });
@@ -542,72 +510,32 @@
     renderActive();
   }
 
-  function collectFormRecord(item) {
-    const record = { ...item.record };
-    FIELDS.forEach(([key]) => {
-      record[key] = $(`f-${key}`).value;
-    });
-    return record;
-  }
-
-  async function saveActive(markReviewed = false, silent = false) {
+  async function saveActive(markReviewed = false, silent = false, extra = {}) {
     const item = activeItem();
     if (!item) return null;
-    const record = collectFormRecord(item);
-    let res;
+    clearTimeout(draftTimer);
+    let saved;
     try {
-      res = await api("/api/queue/save", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          id: item.id,
-          record,
-          mark_reviewed: markReviewed,
-          branch: item.branch,
-          card_color: $("card-color").value,
-          rotation: state.rotation,
-        }),
-      });
+      saved = await postSave(item, { ...extra, mark_reviewed: markReviewed });
     } catch (err) {
       if (markReviewed) {
         // Persist draft & retrieve exact field issues so we can highlight them cleanly.
-        const draftRes = await api("/api/queue/save", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            id: item.id,
-            record,
-            mark_reviewed: false,
-            branch: item.branch,
-            card_color: $("card-color").value,
-            rotation: state.rotation,
-          }),
-        });
-        const draftData = await draftRes.json();
-        state.queue = draftData.queue;
-        applyFieldIssues(draftData.item && draftData.item.issues);
+        const draft = await postSave(item);
+        render();
+        applyFieldIssues(draft && draft.issues);
       }
       throw err;
     }
-    const data = await res.json();
-    state.queue = data.queue;
     if (!silent) {
       setStatus(markReviewed ? "Saved & marked reviewed" : "Normalized fields saved");
     }
     if (markReviewed) {
       clearFieldErrors();
       const next = state.queue.items.find((x) => x.status === "READY_FOR_REVIEW");
-      if (next) {
-        const sel = await api("/api/queue/select", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id: next.id }),
-        });
-        state.queue = await sel.json();
-      }
+      if (next) await selectItem(next.id);
     }
     render();
-    return data.item;
+    return saved;
   }
 
   async function downloadCurrent(format) {
@@ -678,7 +606,7 @@
 
   async function refreshQueue() {
     const res = await api("/api/queue");
-    state.queue = await res.json();
+    setQueue(await res.json());
     render();
   }
 
@@ -739,7 +667,9 @@
       try {
         const res = await api("/api/cache/clear", { method: "POST", body: "{}" });
         const data = await res.json();
-        state.queue = data.queue;
+        clearTimeout(draftTimer);
+        state.drafts = {};
+        setQueue(data.queue);
         state.filter = "ALL";
         state.zoom = 1;
         state.rotation = 0;
@@ -762,19 +692,35 @@
     $("file-input").addEventListener("change", async (e) => {
       const files = Array.from(e.target.files || []);
       if (!files.length) return;
+      let shown = false;
+      const failed = [];
       for (const file of files) {
         setStatus(`Importing ${file.name}...`);
-        const res = await api("/api/import-batch", {
-          method: "POST",
-          headers: { "X-Filename": file.name },
-          body: file,
-        });
-        const data = await res.json();
-        state.queue = data.queue;
-        render();
+        try {
+          const res = await api("/api/import-batch", {
+            method: "POST",
+            headers: { "X-Filename": encodeURIComponent(file.name) },
+            body: file,
+          });
+          const data = await res.json();
+          setQueue(data.queue);
+          if (!shown && data.imported_ids.length) {
+            shown = true;
+            await selectItem(data.imported_ids[0]);
+            clearFieldErrors();
+            hideDownloadFeedback();
+          }
+          render();
+        } catch (err) {
+          failed.push(`${file.name} (${err.message})`);
+        }
       }
       e.target.value = "";
-      setStatus(`Imported ${files.length} file(s); background OCR running`);
+      setStatus(
+        failed.length
+          ? `Could not import: ${failed.join(", ")}`
+          : `Imported ${files.length} file(s); background OCR running`
+      );
     });
 
     document.querySelectorAll(".branch-btn").forEach((btn) => {
@@ -782,7 +728,7 @@
         const item = activeItem();
         if (!item) return;
         item.branch = btn.dataset.branch;
-        saveActive(false).catch((err) => setStatus(err.message));
+        saveActive(false, false, { branch: item.branch }).catch((err) => setStatus(err.message));
       });
     });
 
@@ -821,7 +767,12 @@
       $("card-flip").classList.add("flipped");
     });
 
-    $("card-color").addEventListener("change", () => saveActive(false).catch((err) => setStatus(err.message)));
+    $("card-color").addEventListener("change", () => {
+      const item = activeItem();
+      if (!item) return;
+      item.card_color = $("card-color").value;
+      saveActive(false, false, { card_color: item.card_color }).catch((err) => setStatus(err.message));
+    });
     $("btn-normalize").addEventListener("click", () => saveActive(false).catch((err) => setStatus(err.message)));
     $("btn-save-review").addEventListener("click", () => saveActive(true).catch((err) => setStatus(err.message)));
     $("btn-zoom-in").addEventListener("click", () => { state.zoom = Math.min(2.5, state.zoom + 0.2); applyTransform(); });
@@ -832,7 +783,7 @@
       const item = activeItem();
       if (item) {
         item.rotation = state.rotation;
-        saveActive(false).catch((err) => setStatus(err.message));
+        saveActive(false, false, { rotation: item.rotation }).catch((err) => setStatus(err.message));
       }
     });
 
@@ -848,7 +799,7 @@
         headers: { "X-Item-Id": item.id, "X-Kind": kind, "X-Filename": file.name },
         body: file,
       });
-      state.queue = await res.json();
+      setQueue(await res.json());
       render();
       setStatus(`Replaced ${kind}`);
     }
@@ -944,6 +895,7 @@
       const btn = $("btn-export-all");
       btn.disabled = true;
       try {
+        await flushDrafts();
         const missing = (state.queue.items || []).filter(
           (x) => (x.status === "REVIEWED" || x.status === "EXPORTED") && (!x.has_photo || !x.has_signature)
         );
@@ -1145,9 +1097,7 @@
   async function init() {
     buildForm();
     bindEvents();
-    const [specRes, queueRes] = await Promise.all([api("/api/card-spec"), api("/api/queue")]);
-    state.spec = await specRes.json();
-    state.queue = await queueRes.json();
+    state.queue = await (await api("/api/queue")).json();
     render();
     setInterval(() => {
       if (state.queue.items.some((x) => x.status === "QUEUED" || x.status === "EXTRACTING")) {

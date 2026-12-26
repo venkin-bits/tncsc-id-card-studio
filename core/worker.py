@@ -74,16 +74,18 @@ class BackgroundOCRWorker:
         with Image.open(scan_path) as source:
             scan = source.convert("RGB").copy()
 
+        sig_out = self.paths.item_dir(item_id) / "signature.png"
+        sig_before = sig_out.stat().st_mtime_ns if sig_out.is_file() else None
         record, metadata = extract_local(scan)
         if self._stop.is_set() or self.queue.get_item(item_id) is None:
             return
         refined_sig = None
         regions = metadata.get("regions") or {}
-        item_dir = self.paths.item_dir(item_id)
-        if regions.get("signature_path"):
+        sig_now = sig_out.stat().st_mtime_ns if sig_out.is_file() else None
+        # Skip if the operator replaced or re-cropped the signature while OCR ran.
+        if regions.get("signature_path") and sig_now == sig_before:
             cand_sig = list(regions["signature_path"])
             try:
-                sig_out = item_dir / "signature.png"
                 save_signature(scan, tuple(cand_sig), sig_out)
                 refined_sig = cand_sig
                 self.queue.set_media_paths(item_id, signature_path=str(sig_out.resolve()))

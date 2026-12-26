@@ -5,6 +5,7 @@ import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from typing import Any
 
 from pathlib import Path
@@ -54,6 +55,7 @@ class QueueManager:
         self._lock = threading.RLock()
         self._items: list[QueueItem] = []
         self._active_id: str | None = None
+        self._rev = 0  # lets the UI ignore replies that arrive out of order
         self._settings: dict[str, Any] = {
             "output_dir": "",
             "last_branch": "north",
@@ -110,9 +112,11 @@ class QueueManager:
             self._active_id = self._items[0].id
 
     def _touch(self, item: QueueItem) -> None:
-        item.updated_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+        # Sub-second: the UI uses this to know when a photo/signature image changed.
+        item.updated_at = datetime.now().isoformat()
 
     def _persist_locked(self) -> None:
+        self._rev += 1
         atomic_write_json(
             self.paths.queue_state_file,
             {
@@ -206,13 +210,18 @@ class QueueManager:
             item = self.get_item(item_id)
             if not item:
                 return
+            if item.status not in ("QUEUED", "EXTRACTING"):
+                return  # reviewed by hand while OCR was still running
             normalized = normalize_record(record)
+            # Whatever is already filled in was typed by the operator; OCR only fills gaps.
+            normalized.update({key: value for key, value in item.record.items() if value})
             normalized["photo_path"] = item.record["photo_path"]
             normalized["signature_path"] = item.record["signature_path"]
             item.record = normalized
             item.card_color = resolve_color(normalized["designation"], item.card_color)
-            if metadata.get("branch") in BRANCHES:
-                item.branch = metadata["branch"]
+            detected = item.extraction.get("branch") or metadata.get("branch")
+            if detected in BRANCHES:
+                item.branch = detected
             if signature_crop:
                 item.signature_crop = list(signature_crop)
             item.extraction = dict(metadata)
@@ -242,12 +251,14 @@ class QueueManager:
     ) -> QueueItem:
         with self._lock:
             item = self._require_locked(item_id)
-            incoming = normalize_record(record_data)
+            incoming = normalize_record({**item.record, **record_data})
             incoming["photo_path"] = item.record["photo_path"]
             incoming["signature_path"] = item.record["signature_path"]
             item.record = incoming
             if branch in BRANCHES:
                 item.branch = branch
+                if item.status in ("QUEUED", "EXTRACTING"):
+                    item.extraction["branch"] = branch  # chosen by hand; OCR must not change it
             requested_color = card_color if card_color in COLORS else item.card_color
             item.card_color = resolve_color(incoming["designation"], requested_color)
             if rotation is not None:
@@ -257,6 +268,8 @@ class QueueManager:
                 if issues:
                     raise ValueError(f"Fix {len(issues)} validation issue(s) before marking reviewed")
                 item.status = "REVIEWED"
+            elif item.status in ("REVIEWED", "EXPORTED") and validate_record(item.record):
+                item.status = "READY_FOR_REVIEW"  # an edit broke it; keep it out of the batch ZIP
             self._touch(item)
             self._persist_locked()
             return item
@@ -277,11 +290,15 @@ class QueueManager:
             self._persist_locked()
             return item
 
-    def update_crops(self, item_id: str, photo_crop: list[float], signature_crop: list[float]) -> QueueItem:
+    def update_crops(
+        self, item_id: str, photo_crop: list[float] | None, signature_crop: list[float] | None
+    ) -> QueueItem:
         with self._lock:
             item = self._require_locked(item_id)
-            item.photo_crop = [float(v) for v in photo_crop]
-            item.signature_crop = [float(v) for v in signature_crop]
+            if photo_crop:
+                item.photo_crop = [float(v) for v in photo_crop]
+            if signature_crop:
+                item.signature_crop = [float(v) for v in signature_crop]
             self._touch(item)
             self._persist_locked()
             return item
@@ -320,6 +337,7 @@ class QueueManager:
             for item in self._items:
                 counts[item.status] = counts.get(item.status, 0) + 1
             return {
+                "rev": self._rev,
                 "active_id": self._active_id,
                 "counts": counts,
                 "total": len(self._items),

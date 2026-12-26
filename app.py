@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import io
 import json
 import os
@@ -17,7 +16,7 @@ import traceback
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 _APP_ROOT = Path(__file__).resolve().parent
 if str(_APP_ROOT) not in sys.path:
@@ -46,7 +45,7 @@ from core.paths import APP_DIR, ASSETS_DIR, CARD_ASSETS_DIR, UI_DIR, AppPaths
 from core.queue_manager import QueueManager
 from core.version import APP_NAME, APP_VERSION
 from core.worker import BackgroundOCRWorker
-from schema import coerce_record, empty_record, validate_record
+from schema import empty_record, normalize_record, validate_record
 import updater
 
 SESSION_TOKEN = secrets.token_urlsafe(32)
@@ -251,7 +250,7 @@ def make_handler(paths: AppPaths, queue: QueueManager, worker: BackgroundOCRWork
                 path = urlparse(self.path).path
 
                 if path == "/api/import-batch":
-                    filename = self.headers.get("X-Filename", "scan.jpg")
+                    filename = unquote(self.headers.get("X-Filename", "scan.jpg"))
                     branch = self.headers.get("X-Branch", queue.get_settings().get("last_branch", "north"))
                     pages = load_scan_pages(body, filename)
                     created_ids: list[str] = []
@@ -334,15 +333,18 @@ def make_handler(paths: AppPaths, queue: QueueManager, worker: BackgroundOCRWork
                         raise ValueError("Source scan missing")
                     with Image.open(scan_path) as source:
                         scan = source.convert("RGB").copy()
-                    photo_crop = [float(v) for v in data["photo_crop"]]
-                    sig_crop = [float(v) for v in data["signature_crop"]]
-                    save_photo(scan, tuple(photo_crop), item_dir / "photo.png")
-                    queue.set_media_paths(item_id, photo_path=str((item_dir / "photo.png").resolve()))
-                    try:
-                        save_signature(scan, tuple(sig_crop), item_dir / "signature.png")
-                        queue.set_media_paths(item_id, signature_path=str((item_dir / "signature.png").resolve()))
-                    except ValueError:
-                        pass
+                    # Only re-cut the box that moved, so a replaced photo/signature is kept.
+                    photo_crop = [float(v) for v in data["photo_crop"]] if data.get("photo_crop") else None
+                    sig_crop = [float(v) for v in data["signature_crop"]] if data.get("signature_crop") else None
+                    if photo_crop:
+                        save_photo(scan, tuple(photo_crop), item_dir / "photo.png")
+                        queue.set_media_paths(item_id, photo_path=str((item_dir / "photo.png").resolve()))
+                    if sig_crop:
+                        try:
+                            save_signature(scan, tuple(sig_crop), item_dir / "signature.png")
+                            queue.set_media_paths(item_id, signature_path=str((item_dir / "signature.png").resolve()))
+                        except ValueError:
+                            pass
                     item = queue.update_crops(item_id, photo_crop, sig_crop)
                     self._json(200, {"item": item.to_dict(), "queue": queue.snapshot()})
 
@@ -414,16 +416,18 @@ def make_handler(paths: AppPaths, queue: QueueManager, worker: BackgroundOCRWork
 
                 elif path == "/api/preview":
                     data = json.loads(body)
-                    item_id = str(data["id"])
-                    item_dir = paths.item_dir(item_id)
-                    rec = coerce_record(data["record"])
+                    rec, item_dir = empty_record(), paths.queue_dir
+                    if data.get("id"):
+                        item = queue.get_item(str(data["id"]))
+                        if not item:
+                            raise ValueError("Item not found")
+                        rec = normalize_record({**item.record, **data["record"]})
+                        item_dir = paths.item_dir(item.id)
                     color = resolve_color(rec["designation"], data.get("card_color", "blue"))
                     branch = data.get("branch", "north")
-                    front = png_bytes(render_front(rec, item_dir, color, branch=branch, custom_assets_dir=paths.custom_assets_dir))
-                    back = png_bytes(render_back(rec, item_dir, color))
                     self._json(200, {
-                        "front": "data:image/png;base64," + base64.b64encode(front).decode("ascii"),
-                        "back": "data:image/png;base64," + base64.b64encode(back).decode("ascii"),
+                        "front": build_svg("front", rec, item_dir, color, branch=branch, custom_assets_dir=paths.custom_assets_dir).decode("utf-8"),
+                        "back": build_svg("back", rec, item_dir, color).decode("utf-8"),
                         "card_color": color,
                     })
 
