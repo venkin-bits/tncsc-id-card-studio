@@ -206,7 +206,11 @@ def _path_to_data_uri(path: Path | None, clean_sig: bool = False) -> str:
 
 
 def _apply_safe_margin_raster(image: Image.Image) -> Image.Image:
-    """Inset card artwork by SAFE_MARGIN_MM on all four sides so edge cutting never clips content."""
+    """Inset card artwork by SAFE_MARGIN_MM, bleeding edge colours out to the card edges.
+
+    Text and images stay inside the safe area. The margin repeats the artwork's outermost
+    pixels, so colour bands run to the trim edge and white areas stay white.
+    """
     if SAFE_MARGIN_MM <= 0:
         return image
     cw, ch = image.size
@@ -214,23 +218,32 @@ def _apply_safe_margin_raster(image: Image.Image) -> Image.Image:
     my = max(1, round((SAFE_MARGIN_MM / float(MM_HEIGHT)) * ch))
     inner_w = max(1, cw - 2 * mx)
     inner_h = max(1, ch - 2 * my)
-    fitted = image.resize((inner_w, inner_h), Image.Resampling.LANCZOS)
-    canvas = Image.new("RGB", (cw, ch), "white")
-    canvas.paste(fitted, (mx, my))
-    return canvas
+    fitted = image.convert("RGB").resize((inner_w, inner_h), Image.Resampling.LANCZOS)
+    bled = np.pad(np.asarray(fitted), ((my, ch - inner_h - my), (mx, cw - inner_w - mx), (0, 0)), mode="edge")
+    return Image.fromarray(bled, mode="RGB")
 
 
-def _wrap_safe_margin_svg(inner_svg: str) -> str:
-    """Inset SVG card artwork by SAFE_MARGIN_MM on all four sides within the 57 x 87 mm canvas."""
+def _wrap_safe_margin_svg(inner_svg: str, primary: str, bands: list[tuple[float, float]]) -> str:
+    """Inset SVG card artwork by SAFE_MARGIN_MM, with colour bands bleeding to the card edges.
+
+    ``bands`` holds (y, height) of each full-width band in artwork coordinates. A band that
+    touches the top or bottom of the artwork also bleeds to that edge of the card.
+    """
+    white = f'<rect width="{WIDTH}" height="{HEIGHT}" fill="#ffffff"/>'
     if SAFE_MARGIN_MM <= 0:
-        return inner_svg
+        return white + inner_svg
     mx = (SAFE_MARGIN_MM / float(MM_WIDTH)) * WIDTH
     my = (SAFE_MARGIN_MM / float(MM_HEIGHT)) * HEIGHT
     sx = (WIDTH - 2.0 * mx) / float(WIDTH)
     sy = (HEIGHT - 2.0 * my) / float(HEIGHT)
+    bleed = []
+    for y, height in bands:
+        top = 0.0 if y <= 0 else my + y * sy
+        bottom = float(HEIGHT) if y + height >= HEIGHT else my + (y + height) * sy
+        bleed.append(f'<rect x="0" y="{top:.2f}" width="{WIDTH}" height="{bottom - top:.2f}" fill="{primary}"/>')
     return (
-        f'<rect width="{WIDTH}" height="{HEIGHT}" fill="#ffffff"/>'
-        f'<g transform="translate({mx:.2f},{my:.2f}) scale({sx:.6f},{sy:.6f})">{inner_svg}</g>'
+        white + "".join(bleed)
+        + f'<g transform="translate({mx:.2f},{my:.2f}) scale({sx:.6f},{sy:.6f})">{inner_svg}</g>'
     )
 
 
@@ -704,7 +717,6 @@ def _front_inner_svg(
         f'<defs><clipPath id="tncsc-front-photo-clip">'
         f'<rect x="{ph["x"]}" y="{ph["y"]}" width="{ph["width"]}" height="{ph["height"]}" rx="{ph["radius"]}"/>'
         f'</clipPath></defs>'
-        f'<rect width="{WIDTH}" height="{HEIGHT}" fill="#ffffff"/>'
         f'<rect x="0" y="0" width="{WIDTH}" height="{f["header_height"]}" fill="{primary}"/>'
         f'<circle cx="{lcx}" cy="{lcy}" r="{lr:.1f}" fill="#ffffff"/>'
         f'<rect x="{er["x"] - 6}" y="{er["y"] - 6}" width="{er["width"] + 12}" height="{er["height"] + 12}" rx="10" fill="#ffffff"/>'
@@ -728,7 +740,7 @@ def _front_inner_svg(
         + f'<text x="{bar["right_x"]}" y="{bar["y"] + bar["height"] / 2}" text-anchor="end" dominant-baseline="middle" fill="#ffffff" font-family="{font}" font-size="{bar["size"]}" font-weight="700">{esc(bar["label"])}</text>'
         + auth_svg
     )
-    return _wrap_safe_margin_svg(inner)
+    return _wrap_safe_margin_svg(inner, primary, [(0, f["header_height"]), (bar["y"], bar["height"])])
 
 
 def _back_inner_svg(record: dict[str, str], media_dir: Path, primary: str) -> str:
@@ -777,7 +789,6 @@ def _back_inner_svg(record: dict[str, str], media_dir: Path, primary: str) -> st
     fb = b["footer_bar"]
 
     inner = (
-        f'<rect width="{WIDTH}" height="{HEIGHT}" fill="#ffffff"/>'
         f'<rect x="0" y="0" width="{WIDTH}" height="{b["header_height"]}" fill="{primary}"/>'
         + "".join(rows_svg)
         + _svg_image(sig_uri, hs["x"], hs["y"], hs["width"], hs["height"], 'preserveAspectRatio="xMaxYMax meet"')
@@ -788,7 +799,7 @@ def _back_inner_svg(record: dict[str, str], media_dir: Path, primary: str) -> st
             for fl in b["footer_lines"]
         )
     )
-    return _wrap_safe_margin_svg(inner)
+    return _wrap_safe_margin_svg(inner, primary, [(0, b["header_height"]), (fb["y"], fb["height"])])
 
 
 def build_svg(
